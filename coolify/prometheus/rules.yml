@@ -1,0 +1,20 @@
+groups:
+  - name: postgres-ha
+    rules:
+      - alert: PatroniTargetDown
+        expr: up{job="patroni"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Patroni target is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }}."
+
+      - alert: HAProxyTargetDown
+        expr: up{job="haproxy"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "HAProxy target is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }}."

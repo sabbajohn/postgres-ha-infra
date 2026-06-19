@@ -1,0 +1,560 @@
+---
+- name: Base packages and system preparation
+  hosts: postgres_nodes:etcd_nodes:backup_repo
+  become: true
+  tasks:
+    - name: Set hostname
+      hostname:
+        name: "{{ node_name }}"
+
+    - name: Install base OS packages
+      apt:
+        update_cache: true
+        name:
+          - curl
+          - wget
+          - gnupg
+          - lsb-release
+          - ca-certificates
+          - software-properties-common
+          - python3-pip
+          - python3-psycopg2
+          - python3-venv
+          - vim
+          - rsync
+          - jq
+          - acl
+          - htop
+          - openssh-client
+        state: present
+
+- name: Install PostgreSQL and database node packages
+  hosts: postgres_nodes
+  become: true
+  tasks:
+    - name: Add PostgreSQL apt repo key
+      shell: |
+        set -e
+        install -d /usr/share/postgresql-common/pgdg
+        curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+          | gpg --dearmor -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg
+      args:
+        creates: /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg
+
+    - name: Add PostgreSQL apt repository
+      copy:
+        dest: /etc/apt/sources.list.d/pgdg.list
+        content: |
+          deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt {{ ansible_distribution_release }}-pgdg main
+
+    - name: Refresh apt metadata
+      apt:
+        update_cache: true
+
+    - name: Install database packages
+      apt:
+        name:
+          - "postgresql-{{ postgres_version }}"
+          - "postgresql-client-{{ postgres_version }}"
+          - postgresql-contrib
+          - pgbackrest
+        state: present
+
+    - name: Stop distribution postgres service
+      service:
+        name: postgresql
+        state: stopped
+        enabled: false
+
+    - name: Create required PostgreSQL directories
+      file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner | default('root') }}"
+        group: "{{ item.group | default('root') }}"
+        mode: "{{ item.mode | default('0755') }}"
+      loop:
+        - { path: "{{ pg_data_dir }}", owner: postgres, group: postgres, mode: '0750' }
+        - { path: /etc/patroni, owner: postgres, group: postgres, mode: '0750' }
+        - { path: /var/log/patroni, owner: postgres, group: postgres, mode: '0750' }
+        - { path: /etc/pgbackrest, owner: postgres, group: postgres, mode: '0750' }
+        - { path: /var/log/pgbackrest, owner: postgres, group: postgres, mode: '0750' }
+        - { path: /var/lib/postgresql/.ssh, owner: postgres, group: postgres, mode: '0700' }
+
+    - name: Clear PGDATA only when cluster was never initialized
+      shell: |
+        if [ ! -f "{{ pg_data_dir }}/PG_VERSION" ]; then
+          rm -rf "{{ pg_data_dir }}"/*
+        fi
+      args:
+        executable: /bin/bash
+
+- name: Install and configure etcd
+  hosts: etcd_nodes
+  become: true
+  tasks:
+    - name: Install etcd packages
+      apt:
+        update_cache: true
+        name:
+          - etcd-server
+          - etcd-client
+        state: present
+
+    - name: Render etcd environment file
+      copy:
+        dest: /etc/default/etcd
+        mode: "0644"
+        content: |
+          ETCD_NAME="{{ node_name }}"
+          ETCD_DATA_DIR="/var/lib/etcd/default"
+          ETCD_INITIAL_ADVERTISE_PEER_URLS="http://{{ node_ip }}:{{ etcd_peer_port }}"
+          ETCD_LISTEN_PEER_URLS="http://{{ node_ip }}:{{ etcd_peer_port }}"
+          ETCD_ADVERTISE_CLIENT_URLS="http://{{ node_ip }}:{{ etcd_client_port }}"
+          ETCD_LISTEN_CLIENT_URLS="http://{{ node_ip }}:{{ etcd_client_port }},http://127.0.0.1:{{ etcd_client_port }}"
+          ETCD_INITIAL_CLUSTER="{% for host in groups['etcd_nodes'] %}{{ hostvars[host].node_name }}=http://{{ hostvars[host].node_ip }}:{{ etcd_peer_port }}{% if not loop.last %},{% endif %}{% endfor %}"
+          ETCD_INITIAL_CLUSTER_STATE="new"
+          ETCD_INITIAL_CLUSTER_TOKEN="{{ etcd_cluster_token }}"
+
+    - name: Enable and restart etcd
+      systemd:
+        name: etcd
+        enabled: true
+        state: restarted
+        daemon_reload: true
+
+- name: Install and configure Patroni
+  hosts: postgres_nodes
+  become: true
+  tasks:
+    - name: Install Patroni with etcd3 backend support
+      pip:
+        name:
+          - "patroni[etcd3]"
+        executable: pip3
+
+    - name: Build Patroni pg_hba block
+      set_fact:
+        patroni_pg_hba_lines: |
+          {% for cidr in postgres_allowed_cidrs %}
+          - host replication {{ replication_user }} {{ cidr }} md5
+          - host all all {{ cidr }} md5
+          {% endfor %}
+          - local all all trust
+
+    - name: Render Patroni configuration
+      copy:
+        dest: /etc/patroni/patroni.yml
+        owner: postgres
+        group: postgres
+        mode: "0640"
+        content: |
+          scope: {{ patroni_scope }}
+          namespace: {{ patroni_namespace }}
+          name: {{ node_name }}
+
+          restapi:
+            listen: {{ node_ip }}:{{ patroni_rest_port }}
+            connect_address: {{ node_ip }}:{{ patroni_rest_port }}
+
+          etcd3:
+            hosts: {% for host in groups['etcd_nodes'] %}{{ hostvars[host].node_ip }}:{{ etcd_client_port }}{% if not loop.last %},{% endif %}{% endfor %}
+
+          bootstrap:
+            dcs:
+              ttl: {{ patroni_ttl }}
+              loop_wait: {{ patroni_loop_wait }}
+              retry_timeout: {{ patroni_retry_timeout }}
+              maximum_lag_on_failover: {{ maximum_lag_on_failover }}
+              postgresql:
+                use_pg_rewind: true
+                use_slots: true
+                parameters:
+                  wal_level: replica
+                  hot_standby: "on"
+                  wal_log_hints: "on"
+                  max_wal_senders: 20
+                  max_replication_slots: 20
+                  max_connections: {{ postgres_max_connections }}
+                  shared_buffers: {{ postgres_shared_buffers }}
+                  wal_keep_size: {{ postgres_wal_keep_size }}
+                  archive_mode: "on"
+                  archive_command: "pgbackrest --stanza={{ pgbackrest_stanza }} archive-push %p"
+                  restore_command: "pgbackrest --stanza={{ pgbackrest_stanza }} archive-get %f %p"
+                  synchronous_commit: "on"
+            initdb:
+              - encoding: UTF8
+              - data-checksums
+            pg_hba:
+          {{ patroni_pg_hba_lines | indent(4, true) }}
+            users:
+              {{ replication_user }}:
+                password: "{{ replication_password }}"
+                options:
+                  - replication
+              {{ rewind_user }}:
+                password: "{{ rewind_password }}"
+                options:
+                  - superuser
+
+          postgresql:
+            listen: {{ node_ip }}:{{ postgres_port }}
+            connect_address: {{ node_ip }}:{{ postgres_port }}
+            data_dir: {{ pg_data_dir }}
+            bin_dir: {{ pg_bin_dir }}
+            config_dir: {{ postgresql_conf_dir }}
+            authentication:
+              superuser:
+                username: {{ postgres_superuser }}
+                password: "{{ postgres_superuser_password }}"
+              replication:
+                username: {{ replication_user }}
+                password: "{{ replication_password }}"
+              rewind:
+                username: {{ rewind_user }}
+                password: "{{ rewind_password }}"
+            parameters:
+              unix_socket_directories: '/var/run/postgresql'
+            create_replica_methods:
+              - basebackup
+            basebackup:
+              max-rate: '100M'
+              checkpoint: 'fast'
+            pg_hba:
+          {{ patroni_pg_hba_lines | indent(4, true) }}
+            tags:
+              nofailover: false
+              noloadbalance: false
+              clonefrom: false
+              nosync: false
+
+    - name: Create Patroni systemd unit
+      copy:
+        dest: /etc/systemd/system/patroni.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Patroni PostgreSQL HA Cluster Node
+          After=network-online.target etcd.service
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          User=postgres
+          Group=postgres
+          ExecStart=/usr/local/bin/patroni /etc/patroni/patroni.yml
+          Restart=always
+          RestartSec=5
+          LimitNOFILE=102400
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Enable and start Patroni
+      systemd:
+        name: patroni
+        enabled: true
+        state: started
+        daemon_reload: true
+
+- name: Prepare backup repository host
+  hosts: backup_repo
+  become: true
+  tasks:
+    - name: Ensure postgres group exists
+      group:
+        name: postgres
+        system: true
+        state: present
+
+    - name: Ensure postgres user exists
+      user:
+        name: postgres
+        group: postgres
+        home: /var/lib/postgresql
+        shell: /bin/bash
+        system: true
+        create_home: true
+        state: present
+
+    - name: Install pgBackRest repository packages
+      apt:
+        update_cache: true
+        name:
+          - pgbackrest
+          - rsync
+          - openssh-server
+        state: present
+
+    - name: Enable SSH service
+      systemd:
+        name: ssh
+        enabled: true
+        state: started
+
+    - name: Create repository and SSH paths
+      file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ pgbackrest_repo_path }}", mode: "0750" }
+        - { path: /var/lib/postgresql/.ssh, mode: "0700" }
+        - { path: /etc/pgbackrest, mode: "0750" }
+        - { path: /var/log/pgbackrest, mode: "0750" }
+
+    - name: Render pgBackRest repository config
+      copy:
+        dest: /etc/pgbackrest/pgbackrest.conf
+        owner: postgres
+        group: postgres
+        mode: "0640"
+        content: |
+          [global]
+          repo1-path={{ pgbackrest_repo_path }}
+          repo1-retention-full=7
+          start-fast=y
+          process-max=4
+          log-level-console=info
+          log-level-file=detail
+
+- name: Configure pgBackRest on database nodes
+  hosts: postgres_nodes
+  become: true
+  tasks:
+    - name: Render pgBackRest database config
+      copy:
+        dest: /etc/pgbackrest/pgbackrest.conf
+        owner: postgres
+        group: postgres
+        mode: "0640"
+        content: |
+          [global]
+          repo1-host={{ pgbackrest_repo_host }}
+          repo1-host-user=postgres
+          repo1-path={{ pgbackrest_repo_path }}
+          repo1-retention-full=7
+          start-fast=y
+          process-max=4
+          log-level-console=info
+          log-level-file=detail
+
+          [{{ pgbackrest_stanza }}]
+          pg1-path={{ pg_data_dir }}
+
+    - name: Generate postgres SSH key for pgBackRest
+      command:
+        cmd: ssh-keygen -t ed25519 -N "" -C "{{ inventory_hostname }} pgbackrest" -f /var/lib/postgresql/.ssh/id_ed25519
+        creates: /var/lib/postgresql/.ssh/id_ed25519
+      become_user: postgres
+
+    - name: Read postgres pgBackRest public key
+      slurp:
+        src: /var/lib/postgresql/.ssh/id_ed25519.pub
+      register: pgbackrest_public_key
+
+- name: Authorize pgBackRest SSH keys on repository host
+  hosts: backup_repo
+  become: true
+  tasks:
+    - name: Ensure postgres authorized_keys exists
+      file:
+        path: /var/lib/postgresql/.ssh/authorized_keys
+        state: touch
+        owner: postgres
+        group: postgres
+        mode: "0600"
+
+    - name: Authorize database node keys for postgres
+      lineinfile:
+        path: /var/lib/postgresql/.ssh/authorized_keys
+        line: "{{ hostvars[item].pgbackrest_public_key.content | b64decode | trim }}"
+        create: true
+        owner: postgres
+        group: postgres
+        mode: "0600"
+      loop: "{{ groups['postgres_nodes'] }}"
+
+- name: Trust backup repository SSH host key
+  hosts: postgres_nodes
+  become: true
+  tasks:
+    - name: Add backup repository host key for postgres
+      shell: |
+        set -e
+        touch /var/lib/postgresql/.ssh/known_hosts
+        chown postgres:postgres /var/lib/postgresql/.ssh/known_hosts
+        chmod 0600 /var/lib/postgresql/.ssh/known_hosts
+        ssh-keygen -R "{{ pgbackrest_repo_host }}" -f /var/lib/postgresql/.ssh/known_hosts >/dev/null 2>&1 || true
+        ssh-keyscan -H "{{ pgbackrest_repo_host }}" >> /var/lib/postgresql/.ssh/known_hosts
+        chown postgres:postgres /var/lib/postgresql/.ssh/known_hosts
+      args:
+        executable: /bin/bash
+
+- name: Create stanza and application database on Patroni primary
+  hosts: postgres_nodes
+  become: true
+  tasks:
+    - name: Detect local Patroni role
+      shell: |
+        for _ in $(seq 1 30); do
+          if curl -fsS "http://{{ node_ip }}:{{ patroni_rest_port }}/primary" >/dev/null; then
+            echo primary
+            exit 0
+          fi
+          if curl -fsS "http://{{ node_ip }}:{{ patroni_rest_port }}/replica" >/dev/null; then
+            echo replica
+            exit 0
+          fi
+          sleep 5
+        done
+        exit 1
+      args:
+        executable: /bin/bash
+      register: patroni_role
+      changed_when: false
+
+    - name: Verify exactly one Patroni primary is available
+      assert:
+        that:
+          - groups['postgres_nodes'] | map('extract', hostvars, 'patroni_role') | selectattr('stdout', 'equalto', 'primary') | list | length == 1
+        fail_msg: "Expected exactly one Patroni primary before creating the stanza and app database."
+      run_once: true
+
+    - name: Create pgBackRest stanza
+      shell: |
+        sudo -u postgres pgbackrest --stanza={{ pgbackrest_stanza }} stanza-create || true
+      args:
+        executable: /bin/bash
+      when: patroni_role.stdout == "primary"
+
+    - name: Create application database if missing
+      shell: |
+        PGPASSWORD='{{ postgres_superuser_password }}' psql -h {{ node_ip }} -p {{ postgres_port }} -U {{ postgres_superuser }} -tc "SELECT 1 FROM pg_database WHERE datname='{{ app_db_name }}'" | grep -q 1 || \
+        PGPASSWORD='{{ postgres_superuser_password }}' createdb -h {{ node_ip }} -p {{ postgres_port }} -U {{ postgres_superuser }} {{ app_db_name }}
+      args:
+        executable: /bin/bash
+      when: patroni_role.stdout == "primary"
+
+    - name: Create application role and grant privileges
+      shell: |
+        PGPASSWORD='{{ postgres_superuser_password }}' psql -h {{ node_ip }} -p {{ postgres_port }} -U {{ postgres_superuser }} <<'SQL'
+        DO $$
+        BEGIN
+          IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{{ app_db_user }}') THEN
+            CREATE ROLE {{ app_db_user }} LOGIN PASSWORD '{{ app_db_password }}';
+          END IF;
+        END$$;
+        GRANT ALL PRIVILEGES ON DATABASE {{ app_db_name }} TO {{ app_db_user }};
+        SQL
+      args:
+        executable: /bin/bash
+      when: patroni_role.stdout == "primary"
+
+- name: Install and configure HAProxy and PgBouncer on proxy nodes
+  hosts: proxies
+  become: true
+  tasks:
+    - name: Install proxy packages
+      apt:
+        update_cache: true
+        name:
+          - haproxy
+          - pgbouncer
+        state: present
+
+    - name: Render HAProxy config
+      copy:
+        dest: /etc/haproxy/haproxy.cfg
+        mode: "0644"
+        content: |
+          global
+              log /dev/log local0
+              log /dev/log local1 notice
+              daemon
+              maxconn 10000
+
+          defaults
+              log global
+              mode tcp
+              option tcplog
+              timeout connect 5s
+              timeout client 1m
+              timeout server 1m
+
+          listen haproxy_metrics
+              bind *:{{ haproxy_stats_port }}
+              mode http
+              http-request use-service prometheus-exporter if { path /metrics }
+              stats enable
+              stats uri /stats
+              stats refresh 10s
+
+          frontend postgres_rw
+              bind *:{{ haproxy_rw_port }}
+              default_backend postgres_primary
+
+          backend postgres_primary
+              option httpchk GET /primary
+              http-check expect status 200
+              default-server inter 3s fall 3 rise 2 on-marked-down shutdown-sessions
+          {% for host in groups['postgres_nodes'] %}
+              server {{ hostvars[host].node_name }} {{ hostvars[host].node_ip }}:{{ postgres_port }} check port {{ patroni_rest_port }}
+          {% endfor %}
+
+          frontend postgres_ro
+              bind *:{{ haproxy_ro_port }}
+              default_backend postgres_replicas
+
+          backend postgres_replicas
+              option httpchk GET /replica
+              http-check expect status 200
+              default-server inter 3s fall 3 rise 2 on-marked-down shutdown-sessions
+          {% for host in groups['postgres_nodes'] %}
+              server {{ hostvars[host].node_name }} {{ hostvars[host].node_ip }}:{{ postgres_port }} check port {{ patroni_rest_port }}
+          {% endfor %}
+
+    - name: Render PgBouncer config
+      copy:
+        dest: /etc/pgbouncer/pgbouncer.ini
+        mode: "0640"
+        owner: postgres
+        group: postgres
+        content: |
+          [databases]
+          * = host=127.0.0.1 port={{ haproxy_rw_port }}
+
+          [pgbouncer]
+          listen_addr = 0.0.0.0
+          listen_port = {{ pgbouncer_port }}
+          auth_type = md5
+          auth_file = /etc/pgbouncer/userlist.txt
+          pool_mode = transaction
+          max_client_conn = 1000
+          default_pool_size = 100
+          admin_users = {{ postgres_superuser }}
+          stats_users = {{ postgres_superuser }}
+
+    - name: Render PgBouncer userlist
+      copy:
+        dest: /etc/pgbouncer/userlist.txt
+        mode: "0600"
+        owner: postgres
+        group: postgres
+        content: |
+          "{{ app_db_user }}" "{{ app_db_password }}"
+          "{{ postgres_superuser }}" "{{ postgres_superuser_password }}"
+
+    - name: Enable and restart HAProxy
+      systemd:
+        name: haproxy
+        enabled: true
+        state: restarted
+
+    - name: Enable and restart PgBouncer
+      systemd:
+        name: pgbouncer
+        enabled: true
+        state: restarted

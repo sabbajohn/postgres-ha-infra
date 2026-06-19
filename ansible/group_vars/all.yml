@@ -1,0 +1,57 @@
+cluster_name: pg-ha-01
+postgres_version: 16
+postgres_port: 5432
+patroni_rest_port: 8008
+
+etcd_client_port: 2379
+etcd_peer_port: 2380
+
+postgres_superuser: postgres
+postgres_superuser_password: "CHANGE_ME_POSTGRES_SUPERUSER"
+replication_user: replicator
+replication_password: "CHANGE_ME_REPLICATION"
+rewind_user: rewind_user
+rewind_password: "CHANGE_ME_REWIND"
+
+app_db_name: appdb
+app_db_user: appuser
+app_db_password: "CHANGE_ME_APP"
+
+patroni_scope: "{{ cluster_name }}"
+patroni_namespace: /service/
+
+pg_data_dir: "/var/lib/postgresql/{{ postgres_version }}/main"
+pg_bin_dir: "/usr/lib/postgresql/{{ postgres_version }}/bin"
+postgresql_conf_dir: "/etc/postgresql/{{ postgres_version }}/main"
+
+etcd_cluster_token: "pg-ha-etcd-01"
+
+# The cluster has two PostgreSQL data nodes and a third etcd witness.
+# Replication is asynchronous so writes can continue if the standby is slow
+# or unavailable; Patroni still refuses failover past this lag threshold.
+maximum_lag_on_failover: 1048576
+patroni_ttl: 30
+patroni_loop_wait: 10
+patroni_retry_timeout: 10
+
+haproxy_rw_port: 5000
+haproxy_ro_port: 5001
+haproxy_stats_port: 8404
+pgbouncer_port: 6432
+
+pgbackrest_repo_host: 172.0.0.5
+pgbackrest_repo_path: /var/lib/pgbackrest
+pgbackrest_stanza: "{{ cluster_name }}"
+
+postgres_allowed_cidrs:
+  - 172.0.0.4/32
+  - 172.0.0.5/32
+  - 172.0.0.9/32
+
+coolify_admin_domain: db-admin.example.com
+coolify_observability_domain: db-observability.example.com
+
+# optional tuning - review before production
+postgres_shared_buffers: 1GB
+postgres_max_connections: 300
+postgres_wal_keep_size: 2048MB

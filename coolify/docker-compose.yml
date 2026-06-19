@@ -1,0 +1,134 @@
+services:
+  pgadmin:
+    image: dpage/pgadmin4:9
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@example.com
+      PGADMIN_DEFAULT_PASSWORD: CHANGE_ME_PGADMIN
+      PGADMIN_CONFIG_ENHANCED_COOKIE_PROTECTION: "True"
+      PGADMIN_CONFIG_LOGIN_BANNER: "PostgreSQL HA admin access"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    networks:
+      - dbops
+
+  dbgate:
+    image: dbgate/dbgate:latest
+    restart: unless-stopped
+    environment:
+      LOGIN: admin
+      PASSWORD: CHANGE_ME_DBGATE
+      CONNECTIONS: infra-rw-vora,infra-rw-lenovo,infra-ro-vora,infra-ro-lenovo
+      LABEL_infra-rw-vora: Patroni RW Vora
+      SERVER_infra-rw-vora: 172.0.0.9
+      PORT_infra-rw-vora: 6432
+      ENGINE_infra-rw-vora: postgres@dbgate-plugin-postgres
+      DATABASE_infra-rw-vora: appdb
+      USER_infra-rw-vora: appuser
+      PASSWORD_infra-rw-vora: CHANGE_ME_APP
+      LABEL_infra-rw-lenovo: Patroni RW Lenovo fallback
+      SERVER_infra-rw-lenovo: 172.0.0.4
+      PORT_infra-rw-lenovo: 6432
+      ENGINE_infra-rw-lenovo: postgres@dbgate-plugin-postgres
+      DATABASE_infra-rw-lenovo: appdb
+      USER_infra-rw-lenovo: appuser
+      PASSWORD_infra-rw-lenovo: CHANGE_ME_APP
+      LABEL_infra-ro-vora: Patroni RO Vora
+      SERVER_infra-ro-vora: 172.0.0.9
+      PORT_infra-ro-vora: 5001
+      ENGINE_infra-ro-vora: postgres@dbgate-plugin-postgres
+      DATABASE_infra-ro-vora: appdb
+      USER_infra-ro-vora: appuser
+      PASSWORD_infra-ro-vora: CHANGE_ME_APP
+      LABEL_infra-ro-lenovo: Patroni RO Lenovo fallback
+      SERVER_infra-ro-lenovo: 172.0.0.4
+      PORT_infra-ro-lenovo: 5001
+      ENGINE_infra-ro-lenovo: postgres@dbgate-plugin-postgres
+      DATABASE_infra-ro-lenovo: appdb
+      USER_infra-ro-lenovo: appuser
+      PASSWORD_infra-ro-lenovo: CHANGE_ME_APP
+    volumes:
+      - dbgate_data:/root/.dbgate
+    networks:
+      - dbops
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules.yml:/etc/prometheus/rules.yml:ro
+      - prometheus_data:/prometheus
+    networks:
+      - dbops
+
+  grafana:
+    image: grafana/grafana:12.0.2
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: CHANGE_ME_GRAFANA
+      GF_SERVER_ROOT_URL: https://db-observability.example.com
+    volumes:
+      - grafana_data:/var/lib/grafana
+    networks:
+      - dbops
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    volumes:
+      - ./prometheus/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    networks:
+      - dbops
+
+  postgres-exporter-rw-vora:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_NAME: postgresql://postgres:CHANGE_ME_POSTGRES_SUPERUSER@172.0.0.9:6432/postgres?sslmode=disable
+    networks:
+      - dbops
+
+  postgres-exporter-ro-vora:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_NAME: postgresql://postgres:CHANGE_ME_POSTGRES_SUPERUSER@172.0.0.9:5001/postgres?sslmode=disable
+    networks:
+      - dbops
+
+  postgres-exporter-rw-lenovo:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_NAME: postgresql://postgres:CHANGE_ME_POSTGRES_SUPERUSER@172.0.0.4:6432/postgres?sslmode=disable
+    networks:
+      - dbops
+
+  postgres-exporter-ro-lenovo:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_NAME: postgresql://postgres:CHANGE_ME_POSTGRES_SUPERUSER@172.0.0.4:5001/postgres?sslmode=disable
+    networks:
+      - dbops
+
+networks:
+  dbops:
+    driver: bridge
+
+volumes:
+  pgadmin_data:
+  dbgate_data:
+  prometheus_data:
+  grafana_data:
+  alertmanager_data:
